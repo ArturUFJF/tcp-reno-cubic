@@ -34,7 +34,7 @@ PERDAS_PCT = [0.01, 0.1, 1]         # por sentido
 DURACAO_S = 30                      # tempo medido
 DESCARTE_S = 5                      # -O 5 (descarta o início, slow start)
 IP_SERVIDOR = "10.0.0.2"
-TENTATIVAS = 3                      # tentativas por execução (o iperf3 3.9 falha de vez em quando)
+TENTATIVAS = 2                      # tentativas por execução (o iperf3 3.9 falha de vez em quando)
 
 PASTA = Path(__file__).resolve().parent / "resultados"
 PASTA_JSON = PASTA / "json"
@@ -155,20 +155,21 @@ def executar_uma(alg, atraso, perda):
 
     net = criar_rede(atraso, perda)
     servidor = None
+    log_srv = f"/tmp/iperf3_servidor_{os.getpid()}.json"
     try:
         if not getattr(net, "built", False):
             net.start()
         preparar_rede(net)
         h1, h2 = net.get("h1", "h2")
 
-        log_srv = f"/tmp/iperf3_servidor_{os.getpid()}.json"
         if os.path.exists(log_srv):
             os.remove(log_srv)
         servidor = h2.popen(["iperf3", "-s", "-1", "-J", "--logfile", log_srv],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1)  # dá tempo do servidor abrir a porta
 
-        saida = h1.cmd(f"iperf3 -c {IP_SERVIDOR} -C {alg} "
+        limite = DURACAO_S + DESCARTE_S + 25  # execução normal termina em ~DURACAO+DESCARTE
+        saida = h1.cmd(f"timeout {limite} iperf3 -c {IP_SERVIDOR} -C {alg} "
                        f"-t {DURACAO_S} -O {DESCARTE_S} -J")
         PASTA.mkdir(parents=True, exist_ok=True)
         (PASTA / "ultima_saida_iperf3.txt").write_text(saida)  # para depurar falhas
@@ -178,12 +179,21 @@ def executar_uma(alg, atraso, perda):
             raise RuntimeError(f"Saída sem JSON:\n{saida}")
         dados = json.loads(saida[ini:fim + 1])
         if "error" not in dados and motivo_incompleto(dados):
-            time.sleep(2)  # dá tempo do servidor terminar de gravar o log
+            try:
+                servidor.wait(timeout=10)  # dá tempo do servidor terminar de gravar o log
+            except subprocess.TimeoutExpired:
+                pass
             recuperado = recuperar_do_servidor(dados, log_srv)
             if recuperado:
                 return recuperado
         return dados
     finally:
+        try:  # guarda o que o servidor escreveu (vazio = ele não terminou o teste)
+            PASTA.mkdir(parents=True, exist_ok=True)
+            texto_srv = Path(log_srv).read_text() if os.path.exists(log_srv) else "(sem log do servidor)"
+            (PASTA / "ultima_saida_servidor.txt").write_text(texto_srv or "(log do servidor vazio)")
+        except Exception:
+            pass
         if servidor is not None:
             servidor.terminate()
             try:
@@ -192,6 +202,26 @@ def executar_uma(alg, atraso, perda):
                 servidor.kill()
         net.stop()
         time.sleep(1)
+
+
+def obter_execucao(alg, atraso, perda, rep):
+    """Roda uma execução com até TENTATIVAS tentativas. Devolve o JSON ou None."""
+    for t in range(1, TENTATIVAS + 1):
+        try:
+            dados = executar_uma(alg, atraso, perda)
+            extrair_metricas(dados)  # valida antes de salvar
+            return dados
+        except Exception as e:
+            print(f"   tentativa {t}/{TENTATIVAS} falhou: {e}", flush=True)
+            bruto = PASTA / "ultima_saida_iperf3.txt"
+            if bruto.exists():  # guarda a saída da falha para consulta
+                (PASTA / f"falha_{alg}_d{atraso}_p{perda}_r{rep}_t{t}.txt").write_text(bruto.read_text())
+            srv = PASTA / "ultima_saida_servidor.txt"
+            if srv.exists():
+                (PASTA / f"falha_{alg}_d{atraso}_p{perda}_r{rep}_t{t}_servidor.txt").write_text(srv.read_text())
+            subprocess.run(["mn", "-c"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)  # limpa resíduos antes de repetir
+    return None
 
 
 def bateria(repeticoes):
@@ -205,7 +235,15 @@ def bateria(repeticoes):
               for a in ALGORITMOS]
     total = len(combos)
     linhas = []
+    pendentes = []  # execuções que falharam em todas as tentativas
     inicio = time.time()
+
+    def registrar(alg, atraso, perda, rep, dados):
+        linhas.append(linha(alg, atraso, perda, rep, dados))
+        v = linhas[-1]
+        extra = "  (recuperado do servidor)" if dados.get("recuperado_do_servidor") else ""
+        print(f"   -> {v['vazao_mbps']} Mbit/s, {v['retransmissoes']} retransmissões{extra}")
+        escrever_csv(linhas)  # grava a cada passo, para não perder nada
 
     for i, (rep, atraso, perda, alg) in enumerate(combos, 1):
         arq = nome_json(alg, atraso, perda, rep)
@@ -213,37 +251,35 @@ def bateria(repeticoes):
 
         if arq.exists():  # permite retomar uma bateria interrompida
             print(f"{rotulo}  (já existe, reaproveitando)")
-            dados = json.loads(arq.read_text())
-        else:
-            print(f"{rotulo} ...", flush=True)
-            dados = None
-            for t in range(1, TENTATIVAS + 1):
-                try:
-                    dados = executar_uma(alg, atraso, perda)
-                    extrair_metricas(dados)  # valida antes de salvar
-                    break
-                except Exception as e:
-                    dados = None
-                    print(f"   tentativa {t}/{TENTATIVAS} falhou: {e}", flush=True)
-                    bruto = PASTA / "ultima_saida_iperf3.txt"
-                    if bruto.exists():  # guarda a saída da falha para consulta
-                        (PASTA / f"falha_{alg}_d{atraso}_p{perda}_r{rep}_t{t}.txt").write_text(bruto.read_text())
-                    subprocess.run(["mn", "-c"], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)  # limpa resíduos antes de repetir
-            if dados is None:
-                print(f"   FALHOU em {TENTATIVAS} tentativas. Saídas em {PASTA}/falha_*.txt\n"
-                      f"   (rode 'sudo mn -c' e execute de novo; o que já foi salvo é reaproveitado)")
-                escrever_csv(linhas)
-                sys.exit(1)
-            arq.write_text(json.dumps(dados, indent=2))
+            registrar(alg, atraso, perda, rep, json.loads(arq.read_text()))
+            continue
 
-        linhas.append(linha(alg, atraso, perda, rep, dados))
-        v = linhas[-1]
-        extra = "  (recuperado do servidor)" if dados.get("recuperado_do_servidor") else ""
-        print(f"   -> {v['vazao_mbps']} Mbit/s, {v['retransmissoes']} retransmissões{extra}")
-        escrever_csv(linhas)  # grava a cada passo, para não perder nada
+        print(f"{rotulo} ...", flush=True)
+        dados = obter_execucao(alg, atraso, perda, rep)
+        if dados is None:
+            print("   FALHOU: pulando e seguindo; tento de novo no fim da bateria.")
+            pendentes.append((rep, atraso, perda, alg))
+            continue
+        arq.write_text(json.dumps(dados, indent=2))
+        registrar(alg, atraso, perda, rep, dados)
+
+    # segunda passada: tenta de novo o que falhou
+    ainda_pendentes = []
+    for rep, atraso, perda, alg in pendentes:
+        print(f"[retomada] {alg:5s} atraso={atraso}ms perda={perda}% rep={rep} ...", flush=True)
+        dados = obter_execucao(alg, atraso, perda, rep)
+        if dados is None:
+            ainda_pendentes.append((rep, atraso, perda, alg))
+            continue
+        nome_json(alg, atraso, perda, rep).write_text(json.dumps(dados, indent=2))
+        registrar(alg, atraso, perda, rep, dados)
 
     print(f"\nConcluído em {(time.time() - inicio) / 60:.1f} min. CSV: {ARQ_CSV}")
+    if ainda_pendentes:
+        print("\nSem resultado válido (rode o comando de novo para tentar mais uma vez):")
+        for rep, atraso, perda, alg in ainda_pendentes:
+            print(f"   {alg} atraso={atraso}ms perda={perda}% rep={rep}")
+        sys.exit(1)
 
 
 def so_csv():
