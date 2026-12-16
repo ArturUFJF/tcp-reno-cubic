@@ -24,4 +24,4 @@ Foram avaliados 9 cenários combinando atraso de propagação e taxa de perda de
 ├── plot.py                 # Agregação estatística e geração dos gráficos comparativos
 ├── resultados/             # Saídas brutas (.json) do iperf3 e tabela consolidada (resultados.csv)
 ├── figuras/                # Resumo estatístico (resumo.csv) e gráficos de vazão e retransmissões
-└── relatorio/              # Relatório final em PDF e código-fonte LaTeX
+└── relatorio/              # Relatório final em PDF
